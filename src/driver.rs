@@ -1,8 +1,9 @@
 use crate::types::{OgType, WebData};
 use crate::utils::*;
+use anyhow::Context;
 use async_process::{Child, Command};
-use fantoccini::{elements::Element, Client, ClientBuilder};
-use futures::{future::try_join_all, lock::Mutex};
+use fantoccini::{Client, ClientBuilder};
+use futures::lock::Mutex;
 use http::Method;
 use http_body_util::BodyExt;
 use std::process;
@@ -64,38 +65,53 @@ pub async fn start(
     );
 
     let address = format!("http://localhost:{}", port.unwrap_or(4444));
-    init(&address, capabilities).await;
+    init(&address, capabilities).await?;
 
     Ok(())
 }
 
 /// Initializes the driver with the specified address.
-pub async fn init(address: &str, capabilities: Option<Capabilities>) {
+pub async fn init(address: &str, capabilities: Option<Capabilities>) -> anyhow::Result<()> {
     if DRIVER.lock().await.is_some() {
         eprintln!("Driver already initialized, skipping connection");
-        return;
+        return Ok(());
     }
 
     let driver = ClientBuilder::native()
         .capabilities(capabilities.unwrap_or_default())
         .connect(address)
         .await
-        .expect("Failed to connect to driver");
+        .context("Failed to connect to driver")?;
 
     *DRIVER.lock().await = Some(driver);
+
+    Ok(())
 }
 
 /// Closes the driver and geckodriver instance.
 /// Without calling this, the geckodriver instance will remain open.
-pub async fn close() {
+pub async fn close() -> anyhow::Result<()> {
     if DRIVER.lock().await.is_none() {
         eprintln!("Driver not initialized, skipping close");
-        return;
+        return Ok(());
     }
 
     // fix this clippy lint?
-    DRIVER.lock().await.take().unwrap().close().await.unwrap();
-    CHILD.lock().await.take().unwrap().kill().unwrap();
+    DRIVER
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Can't take DRIVER!"))?
+        .close()
+        .await?;
+    CHILD
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("Can't take CHILD!"))?
+        .kill()?;
+
+    Ok(())
 }
 
 /// Fetches the data from the specified url.
@@ -112,25 +128,22 @@ pub async fn fetch(url: &str) -> anyhow::Result<WebData> {
     data.title = driver.title().await.unwrap_or_default();
 
     // <meta name="description" />
-    data.description = get_single(driver.clone(), "meta[property=\"og:description\"]").await;
+    data.description = get_single(&driver, "meta[property=\"og:description\"]").await;
 
     // <meta property="og:type" />
-    data.r#type = match get_single(driver.clone(), "meta[property=\"og:type\"]").await {
+    data.r#type = match get_single(&driver, "meta[property=\"og:type\"]").await {
         Some(t) => OgType::from_meta(t.as_str()),
         None => OgType::Website,
     };
 
     // <meta property="og:image" />
-    data.image = get_single(driver.clone(), "meta[property=\"og:image\"]").await;
+    data.image = get_single(&driver, "meta[property=\"og:image\"]").await;
 
     // <meta property="book:author" />, <meta property="article:author" />
-    data.author = get_multiple(driver.clone(), "meta[property$=\":author\"]").await;
+    data.author = get_multiple(&driver, "meta[property$=\":author\"]").await;
 
     // <meta name="theme-color" />
-    data.colour = match find(driver.clone(), "meta[name=\"theme-color\"]")
-        .await
-        .first()
-    {
+    data.colour = match find(&driver, "meta[name=\"theme-color\"]").await.first() {
         Some(e) => Some(
             e.attr("value")
                 .await
@@ -172,7 +185,11 @@ pub async fn download_file_from(
     let mut result = Vec::new();
     while let Some(frame) = body.frame().await {
         match frame {
-            Ok(frame) if frame.is_data() => result.extend_from_slice(&frame.into_data().unwrap()),
+            Ok(frame) if frame.is_data() => result.extend_from_slice(
+                &frame
+                    .into_data()
+                    .map_err(|_| anyhow::anyhow!("Could not turn byte frame into data!"))?,
+            ),
             _ => continue,
         }
     }
@@ -204,6 +221,6 @@ pub mod test {
 
         println!("{:?}", data.len());
 
-        close().await;
+        close().await.unwrap();
     }
 }
